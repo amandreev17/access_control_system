@@ -1,0 +1,291 @@
+    PROCESSOR 12F675
+    #INCLUDE <P12F675.INC>
+    ERRORLEVEL -.302
+    __CONFIG _CP_OFF & _BODEN_OFF & _MCLRE_OFF & _WDT_OFF & _PWRTE_ON & _INTRC_OSC_NOCLKOUT
+; PIC12F675, 4 MHz, software UART 9600 8N1, normal polarity.
+; Two buttons: INC (GP0), D/A/S (GP3). GP1 jumper: DS or TX.
+; Set REAL_PIC to 1 only for physical PIC with valid factory RETLW at 0x3FF.
+MY_ADDR      EQU B'10000000'
+REAL_PIC     EQU 0
+VALUE        EQU 0x20
+PACKET       EQU 0x21
+RXBUF        EQU 0x22
+FTEMP        EQU 0x23
+FBITCOUNT    EQU 0x24
+TEMP         EQU 0x25
+COUNT_BUT    EQU 0x26
+COUNT_BAUD   EQU 0x27
+CANDIDATE    EQU 0x28
+STABLE       EQU 0x29
+DB_LEFT      EQU 0x2A
+KEY_EVENT    EQU 0x2B
+
+BUT_INC      EQU 0
+BUT_MODE     EQU 3
+DAT          EQU 1
+LATCH        EQU 2
+CLK          EQU 4
+RX           EQU 5
+KEY_MASK     EQU B'00001001'
+PORT_MASK    EQU B'00101011'
+
+    ORG 0x0000
+    GOTO INIT
+    ORG 0x0004
+    RETFIE
+
+TABSSEG:
+    ADDWF PCL, F
+    DT 0xFC, 0x60, 0xDA, 0xF2
+    DT 0x66, 0xB6, 0xBE, 0xE0
+    DT 0xFE, 0xE6, 0xEE, 0x3E
+    DT 0x9C, 0x7A, 0x9E, 0x8E
+
+INIT:
+    MOVLW (1 << DAT)
+    MOVWF GPIO
+    CLRF INTCON
+    CLRF PCLATH
+    MOVLW .7
+    MOVWF CMCON
+    CLRF ADCON0
+    BSF STATUS, RP0
+    IF REAL_PIC == 1
+    CALL 0x3FF              ; Preserve factory calibration word
+    MOVWF OSCCAL
+    ENDIF
+    CLRF ANSEL
+    MOVLW PORT_MASK
+    MOVWF TRISIO
+    MOVLW B'00000100'       ; Enable WPU, TMR0 prescaler 1:32
+    MOVWF OPTION_REG
+    MOVLW B'00100010'       ; Weak pull-ups on GP1 and GP5
+    MOVWF WPU
+    BCF STATUS, RP0
+    CLRF TMR0
+    BCF INTCON, T0IF
+    CLRF VALUE
+    CLRF PACKET
+    CLRF COUNT_BUT
+    CLRF CANDIDATE
+    CLRF STABLE
+    CLRF DB_LEFT
+    MOVLW 0xFC
+    CALL PUSH_REGISTER      ; Start simulation with all jumpers in DS
+
+WAIT_DATA:
+    BTFSS GPIO, RX          ; Normal UART: start = 0
+    CALL RECEIVER
+    BTFSS INTCON, T0IF
+    GOTO WAIT_DATA
+    BCF INTCON, T0IF
+
+POLL_BUTTONS:
+    COMF GPIO, W
+    ANDLW KEY_MASK
+    XORWF CANDIDATE, W
+    BTFSS STATUS, Z
+    GOTO NEW_CANDIDATE
+    MOVF DB_LEFT, F
+    BTFSC STATUS, Z
+    GOTO WAIT_DATA
+    DECFSZ DB_LEFT, F
+    GOTO WAIT_DATA
+    MOVF STABLE, W
+    XORWF CANDIDATE, W
+    ANDWF CANDIDATE, W
+    MOVWF KEY_EVENT
+    MOVF CANDIDATE, W
+    MOVWF STABLE
+    BTFSC KEY_EVENT, BUT_INC
+    CALL BUT0_PRESSED
+    BTFSC KEY_EVENT, BUT_MODE
+    CALL BUT1_PRESSED
+    GOTO WAIT_DATA
+
+NEW_CANDIDATE:
+    XORWF CANDIDATE, F
+    MOVLW .2
+    MOVWF DB_LEFT
+    GOTO WAIT_DATA
+
+BUT0_PRESSED:
+    MOVF COUNT_BUT, W
+    XORLW .2
+    BTFSC STATUS, Z
+    RETURN
+    INCF VALUE, F
+    MOVF COUNT_BUT, W
+    XORLW .1
+    MOVLW .15
+    BTFSC STATUS, Z
+    MOVLW .3
+    ANDWF VALUE, F
+    GOTO SHOW_VALUE
+
+BUT1_PRESSED:
+    INCF COUNT_BUT, F
+    MOVF COUNT_BUT, W
+    XORLW .1
+    BTFSC STATUS, Z
+    GOTO DATA_MODE
+    MOVF COUNT_BUT, W
+    XORLW .2
+    BTFSC STATUS, Z
+    GOTO ADR_MODE
+    GOTO SEND_MODE
+
+DATA_MODE:
+    MOVF VALUE, W
+    ANDLW 0x0F
+    IORLW MY_ADDR
+    MOVWF PACKET
+    GOTO CLR_DATA
+
+ADR_MODE:
+    SWAPF VALUE, W
+    ANDLW 0x30
+    IORWF PACKET, F
+    GOTO CLR_DATA
+
+SEND_MODE:
+    MOVF PACKET, W
+    CALL TRANSMITTER
+    CLRF COUNT_BUT
+    CLRF VALUE
+    CLRF PACKET
+    RETURN
+
+CLR_DATA:
+    CLRF VALUE
+SHOW_VALUE:
+    MOVF VALUE, W
+    CALL TABSSEG
+    GOTO PUSH_REGISTER
+
+TRANSMITTER:                ; 9600 8N1, LSB first
+    MOVWF FTEMP
+    MOVLW (1 << DAT)
+    MOVWF GPIO
+    BSF STATUS, RP0
+    BCF TRISIO, DAT         ; Drive only while sending
+    BCF STATUS, RP0
+    MOVLW .10
+    MOVWF TEMP
+    BCF STATUS, C
+TX_BIT:
+    MOVLW .0
+    BTFSC STATUS, C
+    MOVLW (1 << DAT)
+    MOVWF GPIO
+    CALL BAUD
+    BSF STATUS, C
+    RRF FTEMP, F
+    DECFSZ TEMP, F
+    GOTO TX_BIT
+    NOP
+    NOP
+    NOP
+    BSF STATUS, RP0
+    BSF TRISIO, DAT         ; Release common TX line (Hi-Z)
+    BCF STATUS, RP0
+    RETURN
+
+RECEIVER:
+    CALL HALF_BAUD
+    BTFSC GPIO, RX
+    RETURN
+    CLRF RXBUF
+    MOVLW .8
+    MOVWF TEMP
+RX_BIT:
+    CALL BAUD
+    NOP
+    NOP
+    BCF STATUS, C
+    BTFSC GPIO, RX
+    BSF STATUS, C
+    RRF RXBUF, F
+    DECFSZ TEMP, F
+    GOTO RX_BIT
+    CALL BAUD
+    NOP
+    NOP
+    NOP
+    BTFSS GPIO, RX          ; Stop bit must be high
+    RETURN
+
+CHECK_ADDR:
+    MOVF RXBUF, W
+    ANDLW 0xC0
+    XORLW MY_ADDR
+    BTFSC STATUS, Z
+    RETURN                 ; Ignore own relayed frame
+    MOVF RXBUF, W
+    ANDLW 0xC0
+    XORLW 0xC0
+    BTFSC STATUS, Z
+    RETURN                 ; Source 3 is reserved
+    MOVF RXBUF, W
+    ANDLW 0x30
+    XORLW (MY_ADDR >> 2)
+    BTFSC STATUS, Z
+    GOTO DISPLAY_RX
+    MOVF RXBUF, W
+    ANDLW 0x30
+    XORLW 0x30
+    BTFSS STATUS, Z
+    RETURN
+
+DISPLAY_RX:
+    MOVF RXBUF, W
+    ANDLW 0x0F
+    CALL TABSSEG
+    GOTO PUSH_REGISTER
+
+BAUD:                       ; CALL + delay = 95 us at 4 MHz
+    MOVLW .30
+    MOVWF COUNT_BAUD
+BAUD1:
+    DECFSZ COUNT_BAUD, F
+    GOTO BAUD1
+    RETURN
+
+HALF_BAUD:
+    MOVLW .14
+    MOVWF COUNT_BAUD
+    GOTO HALF_LOOP
+HALF_LOOP:
+    DECFSZ COUNT_BAUD, F
+    GOTO HALF_LOOP
+    RETURN
+
+PUSH_REGISTER:              ; Jumper must be in DS position
+    MOVWF FTEMP
+    CLRF GPIO
+    BSF STATUS, RP0
+    BCF TRISIO, DAT         ; DS output during display update
+    BCF STATUS, RP0
+    MOVLW .8
+    MOVWF FBITCOUNT
+NEXT_BIT:
+    MOVLW .0
+    BTFSC FTEMP, 0
+    MOVLW (1 << DAT)
+    MOVWF GPIO
+    IORLW (1 << CLK)
+    MOVWF GPIO
+    RRF FTEMP, F
+    DECFSZ FBITCOUNT, F
+    GOTO NEXT_BIT
+    CLRF GPIO
+    MOVLW (1 << LATCH)
+    MOVWF GPIO
+    MOVLW (1 << DAT)
+    MOVWF GPIO
+    BSF STATUS, RP0
+    BSF TRISIO, DAT         ; Release common TX line (Hi-Z)
+    BCF STATUS, RP0
+    RETURN
+
+    END
